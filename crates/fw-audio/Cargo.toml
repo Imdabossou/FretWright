@@ -12,6 +12,7 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "fla
 rayon.workspace = true
 vorbis_rs = { version = "0.5", default-features = false, features = ["stream-serial-rng"] }
 wem-core = { path = "../../third_party/wem/crates/wem-core", features = ["parallel"] }
+wem-container = { path = "../../third_party/wem/crates/wem-container" }
 
 [lints]
 workspace = true

@@ -42,7 +42,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Bumped whenever decoding, resampling or encoding output changes, so
 /// cached audio from an older version is re-encoded instead of reused.
 /// 2: gapless MP3 trimming and the exactly aligned resampler.
-pub const REVISION: u32 = 2;
+/// 3: the .wem carries a seek table (Riff Repeater and section restarts need it).
+pub const REVISION: u32 = 3;
 
 /// Planar float audio (one Vec per channel), samples in -1.0..1.0.
 #[derive(Debug, Clone, PartialEq)]
@@ -319,7 +320,91 @@ pub fn encode_wem(audio: &Audio) -> Result<Vec<u8>> {
         }
     }
     let pcm = wem_core::Pcm16::new(48_000, pcm).map_err(|e| Error::Wem(e.to_string()))?;
-    Ok(encoder.encode_pcm(&pcm).map_err(|e| Error::Wem(e.to_string()))?.data)
+    let wem = encoder.encode_pcm(&pcm).map_err(|e| Error::Wem(e.to_string()))?.data;
+    add_seek_table(&wem)
+}
+
+/// Samples between seek table entries, as in every official Rocksmith `.wem`.
+const SEEK_GRANULARITY: u32 = 1024;
+
+/// Rebuilds a Wwise Vorbis `.wem` with a seek table.
+///
+/// The encoder writes none, and without one Rocksmith cannot start the audio
+/// part-way through: Riff Repeater (practising a section) does nothing. Each
+/// entry is a little-endian `(u16 samples, u16 bytes)` step from the previous
+/// one: an entry is made at the packet where at least [`SEEK_GRANULARITY`]
+/// samples have accumulated, recording those samples (counted to the end of
+/// that packet) and the distance from the last entry's packet start to this
+/// packet's start (the first measured from the setup packet). This rule
+/// reproduces the seek tables of all 40 `.wem` files in the 20-song test set
+/// byte for byte.
+fn add_seek_table(wem: &[u8]) -> Result<Vec<u8>> {
+    let err = |e: wem_container::ContainerError| Error::Wem(e.to_string());
+    let parts = wem_container::load_wem_parts_bytes(wem).map_err(err)?;
+    let setup = parts.setup_packet.ok_or_else(|| Error::Wem("the .wem has no setup packet".into()))?;
+    let seek =
+        seek_table(&parts.audio_packets, 2 + setup.len(), parts.fmt.u_blocksize0_pow, parts.fmt.u_blocksize1_pow)?;
+    let extra: Vec<_> = wem_container::parse_chunks(wem)
+        .map_err(err)?
+        .1
+        .into_iter()
+        .filter(|c| c.id != *b"fmt " && c.id != *b"data")
+        .map(|c| (c.id, c.payload))
+        .collect();
+    // Official files count the seek table in only two fmt fields: its own size
+    // (0x28) and the first audio packet's offset in the data chunk (0x2C). The
+    // setup end (0x1C) and the payload size (0x20) leave it out, unlike
+    // wem-container's own recompute, so the fields are written here.
+    let setup_end = 2 + setup.len();
+    let mut packets = Vec::with_capacity(1 + parts.audio_packets.len());
+    packets.push(setup);
+    packets.extend(parts.audio_packets);
+    let payload: usize = packets.iter().map(|p| 2 + p.len()).sum();
+    let mut fmt = parts.fmt_raw;
+    let mut put = |at: usize, v: usize| -> Result<()> {
+        let v = u32::try_from(v).map_err(|_| Error::Wem("the .wem is too large".into()))?;
+        fmt[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    };
+    put(0x1C, setup_end)?;
+    put(0x20, payload)?;
+    put(0x28, seek.len())?;
+    put(0x2C, seek.len() + setup_end)?;
+    let built = wem_container::build_vorbis_wem(parts.fmt, &packets, &seek, parts.endian, &extra, false, Some(&fmt))
+        .map_err(err)?;
+    Ok(built.wem_bytes)
+}
+
+/// The seek table for `audio` packets (without their 2-byte size prefixes)
+/// that start `first_offset` bytes into the packet stream. Packets carry their
+/// Vorbis mode in the first bit (mode 0 short blocks, mode 1 long blocks).
+fn seek_table(audio: &[Vec<u8>], first_offset: usize, short_pow: u8, long_pow: u8) -> Result<Vec<u8>> {
+    let block = |long: bool| 1u32 << if long { long_pow } else { short_pow };
+    let mut table = Vec::new();
+    let (mut samples, mut offset, mut last_offset) = (0u32, first_offset, 0usize);
+    let mut previous: Option<bool> = None;
+    for packet in audio {
+        // an empty packet decodes to nothing and leaves the block size chain alone
+        let Some(first) = packet.first() else {
+            offset += 2;
+            continue;
+        };
+        // the encoder's profile has two modes: 0 short blocks, 1 long blocks
+        let long = first & 1 == 1;
+        if let Some(prev) = previous {
+            samples += (block(prev) + block(long)) / 4;
+        }
+        previous = Some(long);
+        if samples >= SEEK_GRANULARITY {
+            let step = u16::try_from(offset - last_offset).map_err(|_| Error::Wem("seek step too large".into()))?;
+            table.extend_from_slice(&(samples as u16).to_le_bytes());
+            table.extend_from_slice(&step.to_le_bytes());
+            last_offset = offset;
+            samples = 0;
+        }
+        offset += 2 + packet.len();
+    }
+    Ok(table)
 }
 
 /// Encodes audio as Ogg Vorbis at about `-q:a 5`, the feedpak format's recommended quality.
@@ -366,6 +451,78 @@ mod tests {
         assert!(back.frames().abs_diff(audio.frames()) < 2048, "{} frames", back.frames());
         let onset = back.channels[0].iter().position(|s| s.abs() > 0.1).unwrap();
         assert!(onset.abs_diff(rate) < 240, "burst at frame {onset}, expected about {rate}");
+    }
+
+    #[test]
+    fn wem_has_a_seek_table_on_packet_boundaries() {
+        // a transient every 0.25 s gives a mix of short and long blocks
+        let rate = 48_000usize;
+        let x: Vec<f32> =
+            (0..rate * 3)
+                .map(|i| {
+                    if i % (rate / 4) < 200 { ((i as f32) * 0.7).sin() * 0.9 } else { ((i as f32) * 0.01).sin() * 0.2 }
+                })
+                .collect();
+        let audio = Audio { sample_rate: 48_000, channels: vec![x.clone(), x] };
+        let wem = encode_wem(&audio).unwrap();
+        let parts = wem_container::load_wem_parts_bytes(&wem).unwrap();
+        let table: Vec<(u32, usize)> = parts
+            .seek_table
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|e| (u16::from_le_bytes([e[0], e[1]]) as u32, u16::from_le_bytes([e[2], e[3]]) as usize))
+            .collect();
+        assert!(!table.is_empty());
+        // header fields laid out as in official files
+        let setup_end = 2 + parts.setup_packet.as_ref().unwrap().len() as u32;
+        let seek_len = parts.seek_table.len() as u32;
+        assert_eq!(parts.fmt.dw_seek_table_size, seek_len);
+        assert_eq!(parts.fmt.dw_first_audio_packet_offset, setup_end);
+        assert_eq!(parts.fmt.dw_data_payload_size, parts.data_raw.len() as u32 - seek_len);
+        assert_eq!(parts.fmt.dw_vorbis_data_offset, seek_len + setup_end);
+        // every entry must land on the start of an audio packet
+        let mut starts = Vec::new();
+        let mut at = 2 + parts.setup_packet.as_ref().unwrap().len();
+        for p in &parts.audio_packets {
+            starts.push(at);
+            at += 2 + p.len();
+        }
+        let mut offset = 0;
+        let mut samples = 0;
+        for (s, step) in &table {
+            assert!((SEEK_GRANULARITY..2 * SEEK_GRANULARITY).contains(s), "{s} samples in one step");
+            offset += step;
+            samples += s;
+            assert!(starts.contains(&offset), "entry at byte {offset} is not a packet start");
+        }
+        assert!(samples as usize <= audio.frames() + 2048, "table covers {samples} samples");
+        assert!(samples as usize + 2 * SEEK_GRANULARITY as usize >= audio.frames(), "table covers {samples} samples");
+        // the table changes no audio
+        let back = decode_wem(&wem).unwrap();
+        assert_eq!(back.frames(), audio.frames());
+    }
+
+    /// Checks the seek-table rule against official `.wem` files (copyrighted,
+    /// so not in the repo): `FW_OFFICIAL_WEMS=<folder> cargo test -p fw-audio -- --ignored`.
+    #[test]
+    #[ignore]
+    fn seek_table_matches_official_wems() {
+        let dir = std::env::var("FW_OFFICIAL_WEMS").expect("set FW_OFFICIAL_WEMS to a folder of official .wem files");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "wem") {
+                continue;
+            }
+            let parts = wem_container::load_wem_parts_bytes(&std::fs::read(&path).unwrap()).unwrap();
+            let first = 2 + parts.setup_packet.as_ref().unwrap().len();
+            let table = seek_table(&parts.audio_packets, first, parts.fmt.u_blocksize0_pow, parts.fmt.u_blocksize1_pow)
+                .unwrap();
+            assert!(table == parts.seek_table, "{} differs", path.display());
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     fn peak(a: &Audio) -> usize {

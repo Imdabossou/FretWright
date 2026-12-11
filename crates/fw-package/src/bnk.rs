@@ -50,12 +50,33 @@ fn chunk(out: &mut W, name: &[u8; 4], data: &[u8]) {
 }
 
 /// Builds `song_<name>.bnk` for an audio stream; returns (bank, file ID).
+/// Byte offset of the first audio packet in a Wwise Vorbis `.wem` (after the
+/// RIFF header, the seek table and the setup packet); 0 if it cannot be read.
+fn audio_start(wem: &[u8]) -> usize {
+    let u32_at = |at: usize| wem.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let (mut at, mut fmt, mut data) = (12, None, None);
+    while at + 8 <= wem.len() {
+        let size = u32_at(at + 4);
+        match &wem[at..at + 4] {
+            b"fmt " => fmt = Some(at + 8),
+            b"data" => data = Some(at + 8),
+            _ => {}
+        }
+        at += 8 + size + (size & 1);
+    }
+    match (fmt, data) {
+        (Some(fmt), Some(data)) => data + u32_at(fmt + 0x2C),
+        _ => 0,
+    }
+}
+
 pub fn generate(name: &str, wem: &[u8], volume: f32, _platform: Platform, rng: &mut Rng) -> (Vec<u8>, u32) {
     let bank_id = rng.next_positive() as u32;
     let file_id = file_id(name);
     let sound_id = rng.next_positive() as u32;
     let preview = crate::strings::ends_with_ci(name, "_Preview");
-    let prefetch = if preview { 72_000 } else { 51_200 };
+    // the prefetch must hold the whole header and seek table, as official banks do
+    let prefetch = (if preview { 72_000 } else { 51_200 }).max(audio_start(wem) + 2048);
     let mixer_id = 650_605_636u32;
     let action_id = rng.next_positive() as u32;
     let parent_bus = rng.next_positive() as u32;
@@ -168,4 +189,24 @@ fn actor_mixer(mixer_id: u32, sound_id: u32) -> W {
         .i32(1) // numChild
         .u32(sound_id);
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_covers_a_long_seek_table() {
+        // RIFF header, 66-byte fmt with the first audio packet 80,000 bytes into data
+        let mut fmt = vec![0u8; 66];
+        fmt[0x2C..0x30].copy_from_slice(&80_000u32.to_le_bytes());
+        let mut wem = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        wem.extend_from_slice(&66u32.to_le_bytes());
+        wem.extend_from_slice(&fmt);
+        wem.extend_from_slice(b"data");
+        wem.extend_from_slice(&100_000u32.to_le_bytes());
+        wem.resize(wem.len() + 100_000, 0);
+        assert_eq!(audio_start(&wem), 12 + 8 + 66 + 8 + 80_000);
+        assert_eq!(audio_start(b"not a wem"), 0);
+    }
 }
