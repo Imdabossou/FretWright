@@ -15,3 +15,6 @@ target/
 * (FretWright)/
 # proprietary Wwise SDK: never commit it
 Wwise_*/
+
+# local tools and working files, not part of the project
+/benchmark/
